@@ -253,9 +253,29 @@ def parse_ai_commands(ai_response: str, df: pd.DataFrame) -> tuple:
 
 
 # ============================================================
-# IN-MEMORY STORAGE
+# STATELESS DATA ROUND-TRIP (Vercel serverless has no shared memory
+# across function instances, so we can't rely on `sessions` alone —
+# the client holds the source of truth and resends it each request)
+# ============================================================
+def df_to_csv_b64(df: pd.DataFrame) -> str:
+    buf = io.StringIO()
+    df.to_csv(buf, index=False)
+    return base64.b64encode(buf.getvalue().encode('utf-8-sig')).decode('ascii')
+
+
+def csv_b64_to_df(data_csv_b64: str) -> pd.DataFrame:
+    raw = base64.b64decode(data_csv_b64)
+    return pd.read_csv(io.BytesIO(raw), encoding='utf-8-sig')
+
+
+# ============================================================
+# IN-MEMORY STORAGE (best-effort cache only — a warm serverless
+# instance may reuse this, but it must never be the only source
+# of truth; every endpoint below also accepts data_csv from the
+# client so it still works correctly on a cold instance)
 # ============================================================
 sessions = {}
+
 
 
 # ============================================================
@@ -454,6 +474,8 @@ HTML_TEMPLATE = """
         let sessionId = null;
         let apiKey = localStorage.getItem('el3abd_api_key') || '';
         let currentData = null;
+        let currentDataCSV = null;
+        let messageHistory = [];
 
         // Initialize
         if (apiKey) {
@@ -501,6 +523,7 @@ HTML_TEMPLATE = """
 
                 sessionId = data.session_id;
                 currentData = data;
+                currentDataCSV = data.data_csv;
 
                 // Show metrics
                 document.getElementById('metrics').innerHTML = `
@@ -575,6 +598,7 @@ HTML_TEMPLATE = """
             div.innerHTML = html;
             document.getElementById('chatMessages').appendChild(div);
             document.getElementById('chatMessages').scrollTop = document.getElementById('chatMessages').scrollHeight;
+            messageHistory.push({ role: role === 'user' ? 'user' : 'ai', content: content });
         }
 
         async function sendMessage() {
@@ -582,6 +606,7 @@ HTML_TEMPLATE = """
             const message = input.value.trim();
             if (!message || !sessionId) return;
             if (!apiKey) { showStatus('🔑 أدخل مفتاح API الأول', 'error'); return; }
+            if (!currentDataCSV) { addMessage('ai', '❌ البيانات مش محمّلة، ارفع الملف تاني'); return; }
 
             input.value = '';
             addMessage('user', message);
@@ -593,7 +618,13 @@ HTML_TEMPLATE = """
                 const response = await fetch('/chat', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ session_id: sessionId, message: message, api_key: apiKey })
+                    body: JSON.stringify({
+                        session_id: sessionId,
+                        message: message,
+                        api_key: apiKey,
+                        data_csv: currentDataCSV,
+                        history: messageHistory.slice(-6)
+                    })
                 });
 
                 const data = await response.json();
@@ -602,6 +633,17 @@ HTML_TEMPLATE = """
                     addMessage('ai', '❌ ' + data.error);
                 } else {
                     addMessage('ai', data.response, data.changes);
+
+                    // Keep our local copy of the data in sync with any changes the AI made
+                    if (data.data_csv) {
+                        currentDataCSV = data.data_csv;
+                    }
+                    if (data.rows !== undefined && data.columns !== undefined) {
+                        const rowsEl = document.querySelector('#metrics .metric-card:nth-child(1) .metric-value');
+                        const colsEl = document.querySelector('#metrics .metric-card:nth-child(2) .metric-value');
+                        if (rowsEl) rowsEl.textContent = data.rows.toLocaleString();
+                        if (colsEl) colsEl.textContent = data.columns;
+                    }
 
                     // Render charts
                     if (data.charts && data.charts.length > 0) {
@@ -636,10 +678,14 @@ HTML_TEMPLATE = """
         }
 
         async function exportCSV() {
-            if (!sessionId) return;
+            if (!currentDataCSV) return;
 
             try {
-                const response = await fetch(`/export/${sessionId}`);
+                const response = await fetch('/export', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ data_csv: currentDataCSV, filename: 'EL3ABD_Data.csv' })
+                });
                 const blob = await response.blob();
                 const url = window.URL.createObjectURL(blob);
                 const a = document.createElement('a');
@@ -703,6 +749,7 @@ async def upload_file(file: UploadFile = File(...)):
             "categorical_cols": len(categorical_cols),
             "datetime_cols": len(datetime_cols),
             "text_cols": len(text_cols),
+            "data_csv": df_to_csv_b64(df),
             "preview": {
                 "columns": list(df.columns),
                 "data": preview_data
@@ -719,21 +766,23 @@ async def chat_endpoint(request: Request):
         session_id = data.get("session_id")
         message = data.get("message")
         api_key = data.get("api_key")
+        data_csv = data.get("data_csv")
+        client_history = data.get("history", [])
 
-        if not session_id or session_id not in sessions:
-            return JSONResponse({"error": "جلسة غير صالحة"}, status_code=400)
+        if not data_csv:
+            return JSONResponse({"error": "البيانات مش موجودة، جرب ترفع الملف تاني"}, status_code=400)
 
-        session = sessions[session_id]
-        df = session["df"]
-        numeric_cols = session["numeric_cols"]
-        categorical_cols = session["categorical_cols"]
-        datetime_cols = session["datetime_cols"]
-        text_cols = session["text_cols"]
+        try:
+            df = csv_b64_to_df(data_csv)
+        except Exception:
+            return JSONResponse({"error": "تعذر قراءة البيانات المرسلة من المتصفح"}, status_code=400)
+
+        numeric_cols, categorical_cols, datetime_cols, text_cols = classify_columns(df)
 
         data_summary = build_data_summary(df, numeric_cols, categorical_cols, datetime_cols, text_cols)
 
-        history = "\n".join([f"{'المستخدم' if m['role']=='user' else 'المساعد'}: {m['content']}" 
-                             for m in session["messages"][-6:]])
+        history = "\n".join([f"{'المستخدم' if m.get('role')=='user' else 'المساعد'}: {m.get('content','')}"
+                             for m in client_history[-6:]])
 
         prompt = f"""أنت محلل بيانات محترف لشركة مقاولات. بتتكلم بالعربي المصري.
 
@@ -771,41 +820,41 @@ async def chat_endpoint(request: Request):
 
         modified_df, changes, charts, clean_text = parse_ai_commands(ai_response, df)
 
-        if changes:
-            session["df"] = modified_df
-            session["change_log"].extend(changes)
-            numeric_cols, categorical_cols, datetime_cols, text_cols = classify_columns(modified_df)
-            session["numeric_cols"] = numeric_cols
-            session["categorical_cols"] = categorical_cols
-            session["datetime_cols"] = datetime_cols
-            session["text_cols"] = text_cols
-
-        session["messages"].append({"role": "user", "content": message})
-        session["messages"].append({"role": "ai", "content": clean_text})
+        # best-effort cache; not relied upon for correctness
+        if session_id:
+            sessions[session_id] = {
+                "df": modified_df,
+                "numeric_cols": numeric_cols,
+                "categorical_cols": categorical_cols,
+                "datetime_cols": datetime_cols,
+                "text_cols": text_cols,
+            }
 
         return {
             "response": clean_text,
             "changes": changes,
-            "charts": charts
+            "charts": charts,
+            "data_csv": df_to_csv_b64(modified_df),
+            "rows": len(modified_df),
+            "columns": len(modified_df.columns)
         }
 
     except Exception as e:
         return JSONResponse({"error": str(e)}, status_code=500)
 
-@app.get("/export/{session_id}")
-async def export_csv(session_id: str):
-    if session_id not in sessions:
-        return JSONResponse({"error": "جلسة غير صالحة"}, status_code=400)
-
-    session = sessions[session_id]
-    df = session["df"]
-
-    csv_buffer = io.StringIO()
-    df.to_csv(csv_buffer, index=False, encoding='utf-8-sig')
-    csv_bytes = csv_buffer.getvalue().encode('utf-8-sig')
-
-    return Response(
-        content=csv_bytes,
-        media_type="text/csv",
-        headers={"Content-Disposition": f"attachment; filename=EL3ABD_Data_{session_id}.csv"}
-    )
+@app.post("/export")
+async def export_csv(request: Request):
+    try:
+        data = await request.json()
+        data_csv = data.get("data_csv")
+        filename = data.get("filename") or "EL3ABD_Data.csv"
+        if not data_csv:
+            return JSONResponse({"error": "مفيش بيانات للتصدير — ارفع ملف الأول"}, status_code=400)
+        raw = base64.b64decode(data_csv)
+        return Response(
+            content=raw,
+            media_type="text/csv",
+            headers={"Content-Disposition": f"attachment; filename={filename}"}
+        )
+    except Exception as e:
+        return JSONResponse({"error": str(e)}, status_code=500)
