@@ -15,6 +15,12 @@ from plotly.io import to_image
 from fastapi import FastAPI, File, UploadFile, Form, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 import requests
+from sklearn.preprocessing import StandardScaler, OneHotEncoder
+from sklearn.compose import ColumnTransformer
+from sklearn.cluster import KMeans
+from sklearn.metrics import silhouette_score
+from sklearn.decomposition import PCA
+
 
 # ============================================================
 # APP SETUP
@@ -97,6 +103,63 @@ def classify_columns(df: pd.DataFrame) -> tuple:
     return numeric, categorical, datetime, text
 
 
+
+
+# ============================================================
+# CLUSTERING
+# ============================================================
+def build_feature_matrix(df, numeric_cols, categorical_cols):
+    transformers = []
+    if numeric_cols:
+        transformers.append(("num", StandardScaler(), numeric_cols))
+    if categorical_cols:
+        transformers.append(("cat", OneHotEncoder(handle_unknown="ignore", sparse_output=False), categorical_cols))
+    if not transformers:
+        return None, None
+    ct = ColumnTransformer(transformers, remainder='drop')
+    work = df[numeric_cols + categorical_cols].copy()
+    for c in numeric_cols:
+        work[c] = work[c].fillna(work[c].median())
+    for c in categorical_cols:
+        work[c] = work[c].fillna("Missing").astype(str)
+    X = ct.fit_transform(work)
+    return X, ct
+
+
+def choose_k_and_cluster(X, k_min=2, k_max=8):
+    n = X.shape[0]
+    k_max = max(k_min, min(k_max, n - 1, 10))
+    if n < 4 or k_max < 2:
+        return [0] * n, None, {}
+    scores = {}
+    best_k, best_score, best_labels = None, -1, None
+    for k in range(k_min, k_max + 1):
+        try:
+            km = KMeans(n_clusters=k, n_init=10, random_state=42, max_iter=300)
+            labels = km.fit_predict(X)
+            if len(set(labels)) < 2:
+                continue
+            score = silhouette_score(X, labels)
+            scores[k] = score
+            if score > best_score:
+                best_score, best_k, best_labels = score, k, labels
+        except Exception:
+            continue
+    if best_labels is None:
+        best_labels = [0] * n
+    return best_labels.tolist(), best_k, scores
+
+
+def chart_pca_scatter(X, labels):
+    pca = PCA(n_components=2, random_state=42)
+    coords = pca.fit_transform(X)
+    df_pca = pd.DataFrame({'PC1': coords[:, 0], 'PC2': coords[:, 1], 'Cluster': labels})
+    fig = px.scatter(df_pca, x='PC1', y='PC2', color='Cluster',
+                     title=f"PCA Scatter ({pca.explained_variance_ratio_.sum()*100:.1f}%)",
+                     template='plotly_dark', opacity=0.7)
+    return fig
+
+
 def build_data_summary(df: pd.DataFrame, numeric_cols, categorical_cols, datetime_cols, text_cols) -> str:
     lines = ["📊 ملخص البيانات:"]
     lines.append(f"عدد الصفوف: {len(df):,} | عدد الأعمدة: {len(df.columns)}")
@@ -139,6 +202,13 @@ def generate_chart(df: pd.DataFrame, chart_type: str, columns: List[str]) -> Opt
         elif chart_type == "scatter" and len(columns) >= 2:
             fig = px.scatter(df, x=columns[0], y=columns[1],
                            title=f"Scatter — {columns[0]} vs {columns[1]}", template="plotly_dark")
+        elif chart_type == "pca":
+            session = sessions.get(session_id)
+            if session and session.get("X"):
+                X = np.array(session["X"])
+                labels = session.get("labels", [0] * len(X))
+                fig = chart_pca_scatter(X, labels)
+
         elif chart_type == "heatmap":
             numeric_cols = df.select_dtypes(include=[np.number]).columns.tolist()
             if len(numeric_cols) >= 2:
@@ -750,6 +820,19 @@ async def upload_file(file: UploadFile = File(...)):
             "datetime_cols": len(datetime_cols),
             "text_cols": len(text_cols),
             "data_csv": df_to_csv_b64(df),
+                    
+        # Clustering
+        X, ct = build_feature_matrix(df, numeric_cols, categorical_cols)
+        if X is not None and len(df) >= 4:
+            labels, best_k, sil_scores = choose_k_and_cluster(X)
+            df['Cluster'] = labels
+        else:
+            labels = [0] * len(df)
+            best_k = None
+
+"labels": labels,
+            "best_k": best_k,
+            "X": X.tolist() if X is not None else None,
             "preview": {
                 "columns": list(df.columns),
                 "data": preview_data
